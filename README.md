@@ -2,7 +2,7 @@
 
 A high-performance "Plug-and-Play" WebSocket abstraction for Django Channels that implements a pure **Event-Dispatcher pattern**.
 
-## 🚀 Key Features
+##  Key Features
 - **Pure Event-Driven:** No more manual `receive()` logic. Register callbacks for specific events.
 - **Protocol Enforced:** Strict JSON structure for consistent communication.
 - **Stateful Clients:** High-level `ClientModel` to manage user state and messaging.
@@ -12,7 +12,7 @@ A high-performance "Plug-and-Play" WebSocket abstraction for Django Channels tha
 
 ---
 
-## 📦 Installation
+##  Installation
 
 ```bash
 pip install django-eds  # Assuming this package is in your path
@@ -21,7 +21,7 @@ pip install channels[redis] pydantic  # Recommended dependencies
 
 ---
 
-## 🛠️ Configuration
+##  Configuration
 
 ### 1. `settings.py`
 Add `channels` to your `INSTALLED_APPS` and configure the `CHANNEL_LAYERS`.
@@ -70,7 +70,7 @@ application = ProtocolTypeRouter({
 
 ---
 
-## 📖 API Reference
+##  API Reference
 
 ### Event Registration (`EDS`)
 The `eds` instance is a singleton used to register handlers and middlewares.
@@ -126,7 +126,7 @@ async def on_user_left(client, channel_id):
 
 ---
 
-## 📡 Data Protocol
+##  Data Protocol
 
 ### Incoming Packet
 ```json
@@ -151,7 +151,7 @@ async def on_user_left(client, channel_id):
 
 ---
 
-## 📱 Client SDK (Dart/Flutter)
+## Client SDK (Dart/Flutter)
 
 The client implementation is located in the `client_example/` directory.
 
