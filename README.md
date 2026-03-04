@@ -1,62 +1,87 @@
-# django-eds-channel (Event Driven Socket Channel)
+# Django EDS (Event Driven Sockets) Handbook
 
-A high-performance "Plug-and-Play" WebSocket abstraction for Django Channels that implements a pure **Event-Dispatcher pattern**.
-
-##  Key Features
-- **Pure Event-Driven:** No more manual `receive()` logic. Register callbacks for specific events.
-- **Protocol Enforced:** Strict JSON structure for consistent communication.
-- **Stateful Clients:** High-level `ClientModel` to manage user state and messaging.
-- **Channel/Room Management:** Built-in Redis-backed room logic with idle timeouts.
-- **Async-First:** Built from the ground up for `asyncio` and `database_sync_to_async`.
-- **Validation:** Optional Pydantic support for type-safe event parameters.
+Welcome to the definitive guide for `django-eds`. Whether you are building a real-time chat, a live dashboard, or a complex collaborative tool, this handbook will teach you how to master event-driven WebSockets in Django without the headache of manual message handling.
 
 ---
 
-##  Installation
+## Table of Contents
+1. [What is EDS?](#-what-is-eds)
+2. [Core Concepts for Django Developers](#-core-concepts-for-django-developers)
+3. [Installation & Setup](#-installation--setup)
+4. [The Data Protocol (Packets)](#-the-data-protocol-packets)
+5. [The Brain: Event Handlers](#-the-brain-event-handlers)
+6. [The Identity: ClientModel](#-the-identity-clientmodel)
+7. [The Gatekeeper: Middleware](#-the-gatekeeper-middleware)
+8. [The Lifecycle: EDSManager](#-the-lifecycle-edsmanager)
+9. [Summary Checklist](#-summary-checklist)
 
+---
+
+## What is EDS?
+
+Historically, working with WebSockets in Django meant using **Django Channels**. Channels is powerful, but it's low-level. You have to manually receive JSON, parse strings, write endless `if/else` blocks to route events, and handle broadcasting yourself.
+
+**EDS (Event Driven Sockets)** changes that. It implements the **Event-Dispatcher Pattern**—the same pattern you might know from JavaScript or Vue/React. Instead of writing a big "receive" function, you simply **register handlers** for specific event names.
+
+**Why use EDS?**
+- **Structured:** Your code is modular. One handler per event.
+- **Stateful:** Every connection is wrapped in a `ClientModel` that remembers who the user is and what rooms they are in.
+- **Validated:** Use Pydantic to ensure incoming data is exactly what you expect. No more `KeyError` in production.
+
+---
+
+## Core Concepts for Django Developers
+
+If you've never touched WebSockets or Channels, here are the three things you need to know:
+
+1.  **ASGI**: Standard Django uses WSGI, which is synchronous (one request at a time). WebSockets require **ASGI** (Asynchronous Server Gateway Interface), which allows Django to keep thousands of connections open simultaneously without blocking.
+2.  **The Consumer**: Think of this as a "View" for WebSockets. The `EDSConsumer` is the entry point for every connection. It stays alive as long as the user is connected.
+3.  **Channel Layers**: This is Django's way of communicating between different server instances. If "User A" is on Server 1 and "User B" is on Server 2, the Channel Layer (usually backed by Redis) allows them to talk to each other.
+
+---
+
+## Installation & Setup
+
+### 1. Install Dependencies
+EDS requires `channels` and `pydantic`.
 ```bash
-pip install django-eds  # Assuming this package is in your path
-pip install channels[redis] pydantic  # Recommended dependencies
+pip install django-eds channels[redis] pydantic
 ```
 
----
-
-##  Configuration
-
-### 1. `settings.py`
-Add `channels` to your `INSTALLED_APPS` and configure the `CHANNEL_LAYERS`.
+### 2. Configure `settings.py`
+Add the necessary apps and tell Django to use the ASGI application.
 
 ```python
 INSTALLED_APPS = [
-    ...,
-    'channels',
-    'django_eds',
+    'daphne',       # Required for ASGI
+    'channels',     # The base engine
+    'django_eds',   # The event dispatcher
+    ...
 ]
 
-ASGI_APPLICATION = 'myproject.asgi.application'
+ASGI_APPLICATION = 'your_project.asgi.application'
 
+# Configuration for communication between workers
 CHANNEL_LAYERS = {
     'default': {
         'BACKEND': 'channels_redis.core.RedisChannelLayer',
-        'CONFIG': {
-            "hosts": [("127.0.0.1", 6379)],
-        },
+        'CONFIG': { "hosts": [("127.0.0.1", 6379)] },
     },
 }
 ```
 
-### 2. `asgi.py`
-Set up the routing to use `EDSConsumer`.
+### 3. Create `asgi.py`
+This file is the router for your server. It decides if an incoming request is a normal HTTP request or a WebSocket upgrade.
 
 ```python
 import os
 from django.core.asgi import get_asgi_application
 from channels.routing import ProtocolTypeRouter, URLRouter
 from channels.auth import AuthMiddlewareStack
-from django.urls import path
 from django_eds.consumer import EDSConsumer
+from django.urls import path
 
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'myproject.settings')
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'your_project.settings')
 
 application = ProtocolTypeRouter({
     "http": get_asgi_application(),
@@ -70,112 +95,126 @@ application = ProtocolTypeRouter({
 
 ---
 
-##  API Reference
+## The Data Protocol (Packets)
 
-### Event Registration (`EDS`)
-The `eds` instance is a singleton used to register handlers and middlewares.
+EDS enforces a strict JSON protocol. This ensures that your frontend and backend always speak the same language.
 
+### Incoming Packet (Client -> Server)
+When the client sends a message, it **must** follow this structure:
+
+| Field | Type | Description | Required |
+| :--- | :--- | :--- | :--- |
+| `event` | String | The name of the event handler to trigger (e.g., `"chat:msg"`) | **Yes** |
+| `params` | Object | The data payload to send to the handler. | No |
+| `msgId` | String | A unique ID for this message. If provided, the server will include it in the response (Acknowledgment). | No |
+| `broadcast` | Boolean| If `true`, the result of the handler is automatically sent to the `channel`. | No |
+| `channel` | String | The room/group to broadcast to. | Required if `broadcast` is `true` |
+
+### Outgoing Packet (Server -> Client)
+Every message sent by the server (including Acks) follows this structure:
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `event` | String | The name of the event. Success responses are named `<original_event>:ack`. |
+| `data` | Object | The payload returned by the handler. |
+| `channelId`| String | The room this message belongs to (defaults to `"direct"`). |
+| `msgId` | String | The ID from the original client message, allowing the frontend to match the response. |
+
+---
+
+## The Brain: Event Handlers
+
+Handlers are async functions that process specific events. You register them using the `@eds.register` decorator.
+
+### Basic Handler
 ```python
 from django_eds.registry import eds
+
+@eds.register("ping")
+async def handle_ping(client, params):
+    # 'client' is the ClientModel instance
+    # 'params' is the raw dictionary from the client
+    return {"status": "pong"} # This automatically sends "ping:ack" back to the client
+```
+
+### Validated Handler (Recommended)
+By providing a Pydantic schema, you ensure your handler only runs if the data is valid.
+
+```python
 from pydantic import BaseModel
 
-class ChatMessage(BaseModel):
+class ChatSchema(BaseModel):
     text: str
     room: str
 
-@eds.register("chat:msg", schema=ChatMessage)
-async def handle_chat(client, params: ChatMessage):
-    # 'params' is a validated Pydantic model
-    await client.send("chat:ack", {"status": "delivered"})
+@eds.register("chat:send", schema=ChatSchema)
+async def handle_chat(client, params: ChatSchema):
+    # 'params' is now a validated Pydantic object
+    await client.send("chat:receive", {"from": str(client.user), "text": params.text}, channelId=params.room)
 ```
 
-### Middlewares (Hooks)
-Middlewares run before every handler. Return `False` to abort execution.
+---
+
+## The Identity: ClientModel
+
+The `ClientModel` is the most important object in EDS. It represents a single persistent connection. Every handler receives a `client` argument.
+
+### Properties
+- `client.clientId`: A unique string ID for this specific connection.
+- `client.user`: The authenticated Django User object (or `AnonymousUser`).
+- `client.connected_at`: A datetime object of when the connection started.
+- `client.current_channels`: A set of all room IDs this client is currently in.
+
+### Methods
+- `await client.send(event, data, [channelId], [msgId])`: Sends a private message to **only this client**.
+- `await client.join(room_id)`: Subscribes the client to a Channel Group. They will now receive any broadcasts sent to this `room_id`.
+- `await client.leave(room_id)`: Unsubscribes the client from a room.
+
+---
+
+## The Gatekeeper: Middleware
+
+Middlewares allow you to run code **before every handler**. They are perfect for authentication, logging, or rate limiting.
 
 ```python
 @eds.middleware()
-async def auth_check(client, event, params):
+async def check_auth(client, event, params):
+    # Return False to halt execution and send an error to the client
     if not client.user.is_authenticated:
-        await client.send("error", {"msg": "Unauthorized"})
+        await client.send("error", {"msg": "Authentication required"})
         return False
-    return True
+    return True # Continue to the handler
 ```
 
-### Client Model (`ClientModel`)
-Accessible as `client` in handlers.
-- `client.clientId`: Unique ID for the connection.
-- `client.user`: The Django user object.
-- `await client.send(event, data, msgId)`: Send a message to this client only.
-- `await client.join(channel_id)`: Join a room.
-- `await client.leave(channel_id)`: Leave a room.
+---
 
-### Channel Manager (`EDSManager`)
-Handles lifecycle events and timeouts.
+## The Lifecycle: EDSManager
 
+WebSockets often need cleanup logic. What happens when a user joins a room? What happens when a room is empty for 10 minutes? The `manager` handles this.
+
+### Lifecycle Hooks
 ```python
 from django_eds.manager import manager
 
 @manager.onJoin
-async def on_user_joined(client, channel_id):
-    print(f"User {client.user} joined {channel_id}")
+async def welcome_user(client, channel_id):
+    print(f"User {client.user} entered {channel_id}")
 
 @manager.onLeft
-async def on_user_left(client, channel_id):
+async def log_exit(client, channel_id):
     print(f"User {client.user} left {channel_id}")
 ```
 
----
-
-##  Data Protocol
-
-### Incoming Packet
-```json
-{
-  "event": "chat:send",
-  "params": { "text": "Hello world" },
-  "channel": "room_1",
-  "broadcast": true,
-  "msgId": "unique-client-id-123"
-}
-```
-
-### Outgoing Packet
-```json
-{
-  "event": "chat:send:ack",
-  "data": { "status": "ok" },
-  "channelId": "room_1",
-  "msgId": "unique-client-id-123"
-}
-```
+### Idle Timeouts
+The `manager` has built-in support for cleaning up "ghost" rooms. When the last user leaves a channel, an idle timer starts. If no one joins within X seconds, you can trigger cleanup logic.
 
 ---
 
-## Client SDK (Dart/Flutter)
+## Summary Checklist
 
-The client implementation is located in the `client_example/` directory.
+1.  **Define a Schema:** What data does the client send?
+2.  **Register a Handler:** What should the server do with that data?
+3.  **Use `client.join()`**: Put users in rooms to allow broadcasting.
+4.  **Emit Events**: Use `client.send()` to talk back.
 
-### Reconnection Logic
-The `EDSClient` includes a robust reconnection mechanism:
-- If a connection is lost, it transitions to a `reconnecting` state.
-- It attempts to reconnect after a configurable `reconnectInterval` (default 5s).
-- It uses a `shouldReconnect` flag to prevent infinite loops when a user explicitly disconnects.
-
-### Quick Start (Dart)
-
-```dart
-// 1. Initialize the service
-final eds = EDSService(baseUrl: 'ws://your-server/ws/eds/');
-
-// 2. Register for events
-eds.register('chat:message', (data) {
-  print('Received: ${data['text']}');
-});
-
-// 3. Connect and Join
-await eds.connect();
-eds.joinChannel('lobby');
-
-// 4. Emit Events
-eds.emit('chat:send', params: {'text': 'Hello!'});
-```
+Happy Coding!

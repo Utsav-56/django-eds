@@ -89,7 +89,8 @@ class EDSRegistry:
 
         # 4. Execute Handler
         try:
-            return await func(client, params)
+            result = await func(client, params)
+            return result if result is not None else {}
         except Exception as e:
             return {"error": str(e), "event": event, "type": "handler_error"}
 
