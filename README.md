@@ -188,6 +188,85 @@ async def check_auth(client, event, params):
 
 ---
 
+## 🔌 Dynamic Channel Management
+
+Suppose you want to add a user to a channel **dynamically** without them sending an event. You can do this within any EDS handler or even from outside the socket context.
+
+### Inside a Handler
+If the user triggers an action (like joining a group), use the `client` object:
+```python
+@eds.register("groups:join")
+async def join_group(client, params):
+    group_id = params['group_id']
+    await client.join(group_id) # The client is now subscribed to this group's broadcasts
+    return {"message": f"Successfully joined {group_id}"}
+```
+
+### Outside the Socket (Signals/Tasks)
+If you want to force a user into a channel from a normal Django Signal or Celery task:
+```python
+from django_eds.registry import eds
+
+# 1. Get the connected client(s) for the user
+clients = eds.get_clients_by_user(user)
+
+# 2. Force them to join
+for client in clients:
+    await client.join("special_announcements")
+```
+
+---
+
+## 📡 Triggering Events from Normal Django (Signals/Tasks)
+
+One of the most powerful features of EDS is the ability to send messages from anywhere in your Django app (e.g., `signals.py`, `admin.py`, or Background Tasks).
+
+### 1. Broadcasting to a Channel
+Use `eds.emit_to_channel()` to send a message to everyone in a room.
+```python
+from django.db.models.signals import post_save
+from django_eds.registry import eds
+import asyncio
+
+# Note: Django signals are synchronous, so we use async_to_sync or a helper
+from asgiref.sync import async_to_sync
+
+def on_new_comment(sender, instance, **kwargs):
+    # Notify everyone in the 'post_123' room
+    async_to_sync(eds.emit_to_channel)(
+        channel_id=f"post_{instance.post.id}",
+        event="comment:new",
+        data={"user": instance.user.username, "text": instance.text}
+    )
+```
+
+### 2. Targeting a Specific User
+Use `eds.emit_to_user()` to send a message to all devices owned by a specific user.
+```python
+async_to_sync(eds.emit_to_user)(
+    user=target_user,
+    event="notification:alert",
+    data={"message": "You have a new match!"}
+)
+```
+
+---
+
+## 🔧 API Reference: EDS Registry
+
+The `eds` singleton holds the core helpers for interacting with your connected users.
+
+| Method | Description |
+| :--- | :--- |
+| `get_clients_by_user(user)` | Returns a list of `ClientModel` objects for a user (or `[]` if offline). |
+| `get_client_by_id(id)` | Returns a specific `ClientModel` by its unique `clientId`. |
+| `emit_to_channel(channel_id, event, data)` | (Async) Sends a message to an entire group. |
+| `emit_to_user(user, event, data)` | (Async) Sends a message to all connections of a user. |
+| `register(name, schema)` | Decorator to define an event handler. |
+| `middleware()` | Decorator to define a global hook. |
+
+---
+
 ## The Lifecycle: EDSManager
 
 WebSockets often need cleanup logic. What happens when a user joins a room? What happens when a room is empty for 10 minutes? The `manager` handles this.
@@ -215,6 +294,6 @@ The `manager` has built-in support for cleaning up "ghost" rooms. When the last 
 1.  **Define a Schema:** What data does the client send?
 2.  **Register a Handler:** What should the server do with that data?
 3.  **Use `client.join()`**: Put users in rooms to allow broadcasting.
-4.  **Emit Events**: Use `client.send()` to talk back.
+4.  **Emit Events**: Use `eds.emit_to_channel()` for system-wide updates.
 
 Happy Coding!

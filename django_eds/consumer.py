@@ -22,8 +22,8 @@ class EDSConsumer(AsyncJsonWebsocketConsumer):
         # Accept the connection
         await self.accept()
         
-        # Trigger onConnect if registered (can be handled via registry or manager)
-        # For simplicity, we can look for 'sys:connect' in registry
+        # Trigger onConnect if registered
+        eds._track_client_connected(self.client)
         await self._trigger_lifecycle_event("sys:connect")
         logger.info(f"Client connected: {self.client.clientId}")
 
@@ -38,14 +38,37 @@ class EDSConsumer(AsyncJsonWebsocketConsumer):
             await self.client.leave(channel_id)
             await manager.track_leave(self.client, channel_id)
 
+        eds._track_client_disconnected(self.client)
         await self._trigger_lifecycle_event("sys:disconnect")
         logger.info(f"Client disconnected: {self.client.clientId} (code={close_code})")
+
+    async def receive(self, text_data=None, bytes_data=None, **kwargs):
+        """
+        Overridden to handle non-JSON data safely without crashing.
+        """
+        if text_data is not None:
+            try:
+                content = await self.decode_json(text_data)
+                await self.receive_json(content, **kwargs)
+            except json.JSONDecodeError:
+                logger.warning(f"Received invalid JSON from {self.client.clientId}")
+                await self.client.send("error", {"message": "Invalid JSON: The message is not a supported format."})
+            except Exception as e:
+                logger.error(f"Unexpected error in receive: {str(e)}")
+                await self.client.send("error", {"message": "An internal error occurred processing your message."})
+        else:
+            # EDS primarily supports JSON. If bytes are sent, we can reject or ignore.
+            await self.client.send("error", {"message": "Unsupported message type: Expected text/json."})
 
     async def receive_json(self, content):
         """
         Standard entry point for incoming JSON packets.
         Expected structure: { "event": str, "params": dict, "msgId": str }
         """
+        if not isinstance(content, dict):
+            await self.client.send("error", {"message": "Invalid format: Packet must be a JSON object {}."})
+            return
+
         event = content.get("event")
         params = content.get("params", {})
         msg_id = content.get("msgId")

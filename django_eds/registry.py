@@ -21,7 +21,41 @@ class EDSRegistry:
             cls._instance = super(EDSRegistry, cls).__new__(cls)
             cls._instance._handlers = {}
             cls._instance._middlewares = []
+            cls._instance._active_clients: Dict[str, Any] = {} # socket_id -> ClientModel
+            cls._instance._user_to_clients: Dict[Any, Set[str]] = {} # user_id -> {socket_id, ...}
         return cls._instance
+
+    def _track_client_connected(self, client):
+        self._active_clients[client.clientId] = client
+        if client.user and client.user.is_authenticated:
+            user_id = client.user.pk
+            if user_id not in self._user_to_clients:
+                self._user_to_clients[user_id] = set()
+            self._user_to_clients[user_id].add(client.clientId)
+
+    def _track_client_disconnected(self, client):
+        if client.clientId in self._active_clients:
+            del self._active_clients[client.clientId]
+        if client.user and client.user.is_authenticated:
+            user_id = client.user.pk
+            if user_id in self._user_to_clients:
+                self._user_to_clients[user_id].discard(client.clientId)
+                if not self._user_to_clients[user_id]:
+                    del self._user_to_clients[user_id]
+
+    def get_clients_by_user(self, user):
+        """
+        Get all active ClientModel instances for a specific user.
+        """
+        user_id = user.pk if hasattr(user, 'pk') else user
+        client_ids = self._user_to_clients.get(user_id, set())
+        return [self._active_clients[cid] for cid in client_ids if cid in self._active_clients]
+
+    def get_client_by_id(self, client_id: str):
+        """
+        Get a specific ClientModel by its unique clientId.
+        """
+        return self._active_clients.get(client_id)
 
     def register(self, event_name: str, schema: Optional[Type[BaseModel]] = None):
         """
@@ -93,6 +127,35 @@ class EDSRegistry:
             return result if result is not None else {}
         except Exception as e:
             return {"error": str(e), "event": event, "type": "handler_error"}
+
+    async def emit_to_channel(self, channel_id: str, event: str, data: Dict[str, Any], msg_id: Optional[str] = None):
+        """
+        Public method to trigger an event to an entire channel (group) from anywhere.
+        """
+        from channels.layers import get_channel_layer
+        channel_layer = get_channel_layer()
+        if channel_layer:
+            import time
+            await channel_layer.group_send(
+                channel_id,
+                {
+                    "type": "eds.message",
+                    "payload": {
+                        "event": event,
+                        "data": data,
+                        "channelId": channel_id,
+                        "msgId": msg_id or f"srv-{int(time.time() * 1000)}"
+                    }
+                }
+            )
+
+    async def emit_to_user(self, user, event: str, data: Dict[str, Any], msg_id: Optional[str] = None):
+        """
+        Public method to trigger an event to all connected devices/sockets of a specific user.
+        """
+        clients = self.get_clients_by_user(user)
+        for client in clients:
+            await client.send(event, data, msgId=msg_id)
 
 
 # Singleton instance
