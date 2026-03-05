@@ -1,7 +1,7 @@
 import asyncio
 import functools
 import inspect
-from typing import Any, Callable, Dict, List, Optional, Type, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type, Union
 
 try:
     from pydantic import BaseModel, ValidationError
@@ -21,6 +21,7 @@ class EDSRegistry:
             cls._instance = super(EDSRegistry, cls).__new__(cls)
             cls._instance._handlers = {}
             cls._instance._middlewares = []
+            cls._instance._event_middlewares = {} # event_name -> [middlewares]
             cls._instance._active_clients: Dict[str, Any] = {} # socket_id -> ClientModel
             cls._instance._user_to_clients: Dict[Any, Set[str]] = {} # user_id -> {socket_id, ...}
         return cls._instance
@@ -57,7 +58,7 @@ class EDSRegistry:
         """
         return self._active_clients.get(client_id)
 
-    def register(self, event_name: str, schema: Optional[Type[BaseModel]] = None):
+    def register(self, event_name: str, schema: Optional[Type[BaseModel]] = None, middlewares: Optional[List[Callable]] = None):
         """
         Decorator to register an event handler.
         Usage:
@@ -69,6 +70,11 @@ class EDSRegistry:
             if not inspect.iscoroutinefunction(func):
                 raise TypeError(f"Handler for '{event_name}' must be an async function.")
             
+            if middlewares:
+                if event_name not in self._event_middlewares:
+                    self._event_middlewares[event_name] = []
+                self._event_middlewares[event_name].extend(middlewares)
+
             self._handlers[event_name] = {
                 "func": func,
                 "schema": schema
@@ -78,19 +84,40 @@ class EDSRegistry:
 
     def middleware(self):
         """
-        Decorator to register a middleware (hook).
-        Middlewares run before the handler.
-        Usage:
-            @eds.middleware()
-            async def auth_middleware(client, event, params):
-                if not client.user.is_authenticated:
-                    return False  # Abort
-                return True
+        Decorator to register a global middleware (hook).
+        Middlewares run before every handler.
         """
         def decorator(func: Callable):
             if not inspect.iscoroutinefunction(func):
-                raise TypeError("Middleware must be an async function.")
+                raise TypeError("Global middleware must be an async function.")
             self._middlewares.append(func)
+            return func
+        return decorator
+
+    def middleware_for(self, *event_names: Union[str, List[str], Tuple[str, ...]]):
+        """
+        Decorator to register a middleware for one or more specific events.
+        Usage:
+            @eds.middleware_for("chat:msg", "chat:join")
+            @eds.middleware_for(["event1", "event2"])
+            async def check_permissions(client, event, params):
+                ...
+        """
+        # Flatten input in case lists/tuples were passed
+        resolved_names = []
+        for item in event_names:
+            if isinstance(item, (list, tuple)):
+                resolved_names.extend(item)
+            else:
+                resolved_names.append(item)
+
+        def decorator(func: Callable):
+            if not inspect.iscoroutinefunction(func):
+                raise TypeError("Event middleware must be an async function.")
+            for name in resolved_names:
+                if name not in self._event_middlewares:
+                    self._event_middlewares[name] = []
+                self._event_middlewares[name].append(func)
             return func
         return decorator
 
@@ -98,11 +125,18 @@ class EDSRegistry:
         """
         Dispatch an event to its registered handler after passing through middlewares.
         """
-        # 1. Run Middlewares
+        # 1. Run Global Middlewares
         for mw in self._middlewares:
             result = await mw(client, event, params)
             if result is False:
-                return {"error": "Middleware rejected the request", "event": event}
+                return {"error": "Global middleware rejected the request", "event": event}
+
+        # 2. Run Event-Specific Middlewares
+        event_mws = self._event_middlewares.get(event, [])
+        for mw in event_mws:
+            result = await mw(client, event, params)
+            if result is False:
+                return {"error": f"Event middleware '{mw.__name__}' rejected the request", "event": event}
 
         # 2. Lookup Handler
         handler_data = self._handlers.get(event)

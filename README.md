@@ -174,16 +174,39 @@ The `ClientModel` is the most important object in EDS. It represents a single pe
 
 ## The Gatekeeper: Middleware
 
-Middlewares allow you to run code **before every handler**. They are perfect for authentication, logging, or rate limiting.
+Middlewares allow you to run code **before a handler**. Return `False` to halt execution and send an error to the client, or `True` to continue.
 
+### 1. Global Middleware
+Runs before **every** event registered in the system.
 ```python
 @eds.middleware()
-async def check_auth(client, event, params):
-    # Return False to halt execution and send an error to the client
-    if not client.user.is_authenticated:
-        await client.send("error", {"msg": "Authentication required"})
+async def log_everything(client, event, params):
+    print(f"User {client.user} triggered {event}")
+    return True
+```
+
+### 2. Event-Specific Middleware
+Only runs for a specific event. You can define this in two ways:
+
+#### Option A: Inside the `@eds.register` decorator
+Perfect for reusable checks like `admin_only`.
+```python
+@eds.register("delete:user", middlewares=[admin_check, logging_mw])
+async def handle_delete(client, params):
+    ...
+```
+
+#### Option B: Using `@eds.middleware_for()`
+Best for logic that applies to multiple related events.
+```python
+# Multiple arguments
+@eds.middleware_for("chat:msg", "chat:edit", "chat:delete")
+# Or as a list
+@eds.middleware_for(["join", "leave"])
+async def check_user_status(client, event, params):
+    if client.user.is_suspended:
         return False
-    return True # Continue to the handler
+    return True
 ```
 
 ---
@@ -262,8 +285,9 @@ The `eds` singleton holds the core helpers for interacting with your connected u
 | `get_client_by_id(id)` | Returns a specific `ClientModel` by its unique `clientId`. |
 | `emit_to_channel(channel_id, event, data)` | (Async) Sends a message to an entire group. |
 | `emit_to_user(user, event, data)` | (Async) Sends a message to all connections of a user. |
-| `register(name, schema)` | Decorator to define an event handler. |
+| `register(name, schema, [mws])` | Decorator to define an event handler (with optional middlewares). |
 | `middleware()` | Decorator to define a global hook. |
+| `middleware_for(event)` | Decorator to define a middleware for a specific event. |
 
 ---
 
